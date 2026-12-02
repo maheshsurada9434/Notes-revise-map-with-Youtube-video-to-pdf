@@ -61,6 +61,9 @@
   .video b { display: block; font-size: 14.5px; line-height: 1.35; }
   .video span { font-size: 13px; color: var(--muted); }
   .note { font-size: 13px; color: var(--faint); margin: 12px 0 0; }
+  .note.err { color: var(--err); font-weight: 600; font-size: 14px; }
+  .note.ok { color: var(--ok); font-weight: 600; font-size: 14px; }
+  .toast { position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 12px; font-size: 14px; font-weight: 600; z-index: 50; max-width: calc(100vw - 32px); }
 
   .progress { margin-top: 16px; }
   .bar { height: 6px; border-radius: 99px; background: var(--panel-2); overflow: hidden; }
@@ -216,6 +219,7 @@
 </main>
 <footer class="wrap">Made by <a href="https://github.com/maheshsurada9434" rel="author">Mahesh Surada</a>. AI can make mistakes: check answers before you rely on them.</footer>
 
+<div class="toast" id="toast" role="status" hidden></div>
 <dialog id="keyDlg" aria-labelledby="kTitle">
   <form method="dialog" class="dlg" id="keyForm">
     <h3 id="kTitle">Add your free Gemini key</h3>
@@ -224,7 +228,7 @@
       <li>Tap <b>Create API key</b> and copy it.</li>
       <li>Paste it below. It is saved only in this browser.</li>
     </ol>
-    <label class="field">Gemini API key<input id="keyIn" type="password" autocomplete="off" placeholder="AIza…" spellcheck="false"></label>
+    <label class="field">Gemini API key<input id="keyIn" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="AIza…" spellcheck="false"></label>
     <label class="field">Model <small>(the best available one is picked for you)</small><select id="modelSel"><option value="">Pick automatically</option></select></label>
     <p class="note" id="keyNote" style="margin:0"></p>
     <div class="row"><button class="ghost" value="cancel" type="button" id="keyCancel">Cancel</button><button class="btn sm" id="keySave">Save key</button></div>
@@ -278,36 +282,48 @@ const keyDlg = $('#keyDlg');
 const getKey = () => store.get('key', '');
 function openKey(note) {
   $('#keyIn').value = getKey(); $('#keyNote').textContent = note || ''; keyDlg.showModal();
-  if (getKey()) loadModels(getKey());
+  if (getKey()) loadModels(getKey()).then(r => { if (r === 'offline') note(''); });
 }
 $('#keyBtn').addEventListener('click', () => openKey());
 $('#keyCancel').addEventListener('click', () => keyDlg.close());
-$('#keySave').addEventListener('click', async e => {
-  e.preventDefault();
-  const k = $('#keyIn').value.trim();
-  if (!/^[\w-]{20,}$/.test(k)) { $('#keyNote').textContent = 'That does not look like a Gemini key. It usually starts with “AIza”.'; return; }
-  $('#keyNote').textContent = 'Checking the key…';
-  const ok = await loadModels(k);
-  if (!ok) return;
+$('#keyForm').addEventListener('submit', e => { e.preventDefault(); saveKey(); });
+$('#keySave').addEventListener('click', e => { e.preventDefault(); saveKey(); });
+async function saveKey() {
+  const btn = $('#keySave');
+  if (btn.disabled) return;
+  // pasted keys can carry spaces, line breaks, quotes or invisible characters: keep only key characters
+  const k = $('#keyIn').value.replace(/[^A-Za-z0-9_.\-]/g, '');
+  $('#keyIn').value = k;
+  if (k.length < 20) { note('Paste the whole key. It is a long code that usually starts with “AIza”.', 'err'); return; }
+  btn.disabled = true; btn.textContent = 'Checking…'; note('Checking the key with Google…');
+  const res = await loadModels(k);
+  btn.disabled = false; btn.textContent = 'Save key';
+  if (res === 'bad') return;
   store.set('key', k); store.set('model', $('#modelSel').value);
+  if (res === 'offline') toast('Key saved. Google could not be reached to check it, so it will be checked when you make a PDF.');
   keyDlg.close(); paintKeyBtn();
   if (pendingRun) { pendingRun = false; run(); }
-});
+}
+function note(msg, kind) { const n = $('#keyNote'); n.textContent = msg; n.className = 'note ' + (kind || ''); }
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, 4000); }
 function paintKeyBtn() { $('#keyBtn').textContent = getKey() ? 'Gemini key ✓' : 'Add Gemini key'; }
 // Ask Google which models this key can use and prefer the newest stable "flash" model (fast, free tier, reads video).
 async function loadModels(k) {
   try {
-    const r = await fetch(`${API}/models?pageSize=200`, { headers: { 'x-goog-api-key': k } });
-    if (!r.ok) { $('#keyNote').textContent = r.status === 400 || r.status === 403 ? 'Google did not accept this key. Copy it again from AI Studio.' : `Google answered with error ${r.status}. Try again.`; return false; }
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 15000);
+    const r = await fetch(`${API}/models?pageSize=200`, { headers: { 'x-goog-api-key': k }, signal: ctl.signal });
+    clearTimeout(timer);
+    if (r.status === 400 || r.status === 401 || r.status === 403) { note('Google did not accept this key. Copy it again from AI Studio and paste the whole key.', 'err'); return 'bad'; }
+    if (!r.ok) { note(`Google answered with error ${r.status}. The key is saved anyway.`, 'err'); return 'offline'; }
     const list = ((await r.json()).models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
       .map(m => m.name.replace('models/', '')).filter(n => /^gemini-/.test(n) && !/(tts|image|embed|live|audio|thinking|exp|learnlm|robotics|computer)/.test(n));
     const best = rankModels(list)[0] || 'gemini-2.5-flash';
     const saved = store.get('model', '');
     $('#modelSel').innerHTML = `<option value="">Pick automatically (${esc(best)})</option>` + rankModels(list).map(n => `<option ${n === saved ? 'selected' : ''}>${esc(n)}</option>`).join('');
     store.set('autoModel', best);
-    $('#keyNote').textContent = `Key works. ${list.length} models available.`;
-    return true;
-  } catch { $('#keyNote').textContent = 'Could not reach Google. Check the internet and try again.'; return false; }
+    note(`Key works. Using ${best}.`, 'ok');
+    return 'ok';
+  } catch { return 'offline'; }
 }
 function rankModels(names) {
   const ver = n => parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1]);
